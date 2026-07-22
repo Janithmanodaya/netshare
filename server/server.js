@@ -3,7 +3,13 @@
 // =============================================================
 'use strict';
 
-const { DatabaseSync } = require('node:sqlite');
+let DatabaseSync;
+try {
+    DatabaseSync = require('node:sqlite').DatabaseSync;
+} catch (e) {
+    // Falls back to JSON database below
+}
+const { JsonDatabase } = require('./json-db');
 const express    = require('express');
 const http       = require('http');
 const WebSocket  = require('ws');
@@ -33,8 +39,25 @@ function debugLog(prefix, message, extra = null) {
     }
 }
 
+// ── Base Directory Selection ──────────────────────────────────
+let baseDir = __dirname;
+try {
+    const testFile = path.join(__dirname, '.write_test_tmp_' + Date.now());
+    fs.writeFileSync(testFile, 'test');
+    fs.unlinkSync(testFile);
+} catch (e) {
+    baseDir = path.join(os.tmpdir(), 'regnis_v2_fallback');
+    try {
+        if (!fs.existsSync(baseDir)) {
+            fs.mkdirSync(baseDir, { recursive: true });
+        }
+    } catch (err) {
+        baseDir = os.tmpdir();
+    }
+}
+
 // ── Upload Directories ────────────────────────────────────────
-const uploadsDir    = path.join(__dirname, 'uploads');
+const uploadsDir    = path.join(baseDir, 'uploads');
 const chatDir       = path.join(uploadsDir, 'chat');
 const poolDir       = path.join(uploadsDir, 'pool');
 const profilesDir   = path.join(uploadsDir, 'profiles');
@@ -43,10 +66,21 @@ const profilesDir   = path.join(uploadsDir, 'profiles');
 });
 
 // ── SQLite Database Setup ─────────────────────────────────────
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'regnis.db');
-const db = new DatabaseSync(DB_PATH);
-db.exec('PRAGMA journal_mode = WAL');
-db.exec('PRAGMA foreign_keys = ON');
+const DB_PATH = process.env.DB_PATH || path.join(baseDir, 'regnis.db');
+let db;
+if (DatabaseSync) {
+    try {
+        db = new DatabaseSync(DB_PATH);
+        db.exec('PRAGMA journal_mode = WAL');
+        db.exec('PRAGMA foreign_keys = ON');
+    } catch (e) {
+        console.warn('[FALLBACK] Failed to initialize SQLite database, using JSON fallback:', e.message);
+        db = new JsonDatabase(DB_PATH);
+    }
+} else {
+    console.log('[FALLBACK] node:sqlite DatabaseSync not supported, using JSON fallback.');
+    db = new JsonDatabase(DB_PATH);
+}
 
 // Core Tables & Migrations
 db.exec(`
@@ -1536,6 +1570,7 @@ function broadcastUserList() {
 }
 
 function broadcastToChannel(recipient, recipientType, senderUid, payload, includeSelf = true) {
+    const raw = JSON.stringify(payload);
     if (recipientType === 'global') {
         for (const s of sessions.values()) {
             if (includeSelf || s.uid !== senderUid) {
@@ -1544,8 +1579,15 @@ function broadcastToChannel(recipient, recipientType, senderUid, payload, includ
         }
     } else if (recipientType === 'user') {
         sendToUser(recipient, payload);
-        if (includeSelf) sendToUser(senderUid, payload);
-        broadcastToAdmins(payload);
+        if (includeSelf && senderUid !== recipient) {
+            sendToUser(senderUid, payload);
+        }
+        // Broadcast to admins, but do not send duplicate payloads to sender or recipient who already got it
+        for (const s of sessions.values()) {
+            if (s.isAdmin && s.uid !== recipient && s.uid !== senderUid && s.ws.readyState === WebSocket.OPEN) {
+                s.ws.send(raw);
+            }
+        }
     } else if (recipientType === 'group') {
         const members = db.prepare('SELECT uid FROM group_members WHERE group_id = ?').all(recipient);
         members.forEach(m => {
